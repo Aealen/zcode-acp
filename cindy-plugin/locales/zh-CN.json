@@ -1,0 +1,5 @@
+{
+  "name": "ZCode",
+  "description": "把本机安装的 ZCode 作为执行引擎，在 Cindy 中运行单会话任务或参与多 Agent 协作。",
+  "whenToUse": "需要在 Cindy 中通过本机 ZCode 运行任务或作为团队成员协作时使用。"
+}

@@ -1,0 +1,5 @@
+{
+  "name": "ZCode",
+  "description": "Run Cindy tasks and multi-agent team workers with the ZCode installed on this computer.",
+  "whenToUse": "Use when running Cindy tasks or team workers with the local ZCode agent."
+}

@@ -1,0 +1,20 @@
+# dependencies
+node_modules/
+
+# build artifacts (regenerate with `npm run pack:cindy`)
+*.cindy
+
+# logs
+*.log
+npm-debug.log*
+
+# env & secrets
+.env
+.env.*
+
+# editor / os
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/

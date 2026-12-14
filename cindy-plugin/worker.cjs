@@ -1,7 +1,14 @@
 'use strict';
 
 const readline = require('node:readline');
-const { probeZCode } = require('./resolve-zcode.cjs');
+// Cindy 包内所有文件同层扁平（'./'）；仓库布局中 worker 在 cindy-plugin/、核心在根（'../'）。
+let resolveModule;
+try {
+  resolveModule = require('./resolve-zcode.cjs');
+} catch {
+  resolveModule = require('../resolve-zcode.cjs');
+}
+const { probeZCode, listZCodeModels } = resolveModule;
 
 function reply(message) {
   process.stdout.write(JSON.stringify(message) + '\n');
@@ -44,6 +51,21 @@ rl.on('line', async (line) => {
           },
         });
       }
+      return;
+    }
+
+    if (req.method === 'listModels') {
+      // Spawns a throwaway app-server session to read the model list; errors
+      // (including timeouts) fall through to the generic -32603 reply below.
+      const params = req.params || {};
+      const models = await listZCodeModels({
+        timeoutMs: typeof params.timeoutMs === 'number' && params.timeoutMs > 0 ? params.timeoutMs : 25000,
+      });
+      reply({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: { models },
+      });
       return;
     }
 

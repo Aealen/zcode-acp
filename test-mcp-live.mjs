@@ -1,4 +1,4 @@
-// 真实 ZCode 联调：通过插件 zcode-acp.cjs 的 session/new 转发本地 MCP 服务，
+// 真实 ZCode 联调：通过 zcode-acp.cjs（根主入口）的 session/new 转发本地 MCP 服务，
 // 让 ZCode 实际调用 MCP 工具，验证 stdio / http 两条链路。
 // 不并入 test:cindy（需要真实 ZCode 运行时与模型）。
 import assert from 'node:assert/strict';
@@ -255,7 +255,7 @@ async function main() {
   });
   console.log('local http mcp server listening on 127.0.0.1:' + port);
 
-  const acp = createAcpClient(path.join(PLUGIN_DIR, 'zcode-acp.cjs'));
+  const acp = createAcpClient(path.join(HERE, 'zcode-acp.cjs'));
   let permissionRequests = 0;
   acp.setServerRequestHandler((msg) => {
     if (msg.method === 'session/request_permission') {

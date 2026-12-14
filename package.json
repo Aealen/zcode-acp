@@ -7,9 +7,7 @@
     "demo:sdk": "node sdk-client.mjs",
     "test:cindy": "node test-cindy-acp.mjs",
     "test:mcp:live": "node test-mcp-live.mjs",
-    "pack:cindy": "node pack-cindy.mjs",
-    "hooks:install": "node install-hooks.mjs",
-    "hooks:uninstall": "node install-hooks.mjs --uninstall"
+    "pack:cindy": "node pack-cindy.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.15.0"

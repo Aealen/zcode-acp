@@ -9,7 +9,7 @@ const promptIndex = process.argv.indexOf('--prompt')
 const promptText =
   promptIndex >= 0 ? process.argv[promptIndex + 1] : '只回复 OK，不要调用任何工具。'
 
-const child = spawn(process.execPath, [path.join(HERE, 'zcode-acp.mjs')], {
+const child = spawn(process.execPath, [path.join(HERE, 'zcode-acp.cjs')], {
   stdio: ['pipe', 'pipe', 'inherit']
 })
 

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const child = spawn(process.execPath, [path.join(HERE, 'zcode-acp.mjs')], {
+const child = spawn(process.execPath, [path.join(HERE, 'zcode-acp.cjs')], {
   stdio: ['pipe', 'pipe', 'inherit']
 })
 

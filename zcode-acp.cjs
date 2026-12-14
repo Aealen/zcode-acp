@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnZCodeAppServer, killProcessTree } = require('./resolve-zcode.cjs');
+const { encodeModelValue, parseModelValue } = require('./model-value.cjs');
 
 const LOG_DIR = path.join(os.homedir(), '.zcode-acp');
 const LOG_FILE = path.join(LOG_DIR, 'cindy-acp.log');
@@ -124,16 +125,32 @@ function formatToolOutputText(result) {
 }
 
 function buildConfigOptions(session) {
-  const options = [
-    {
-      id: 'mode',
-      name: 'Mode',
-      category: 'mode',
+  const options = [];
+  if (Array.isArray(session.models) && session.models.length > 0) {
+    const modelOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
       type: 'select',
-      currentValue: session.acpMode || 'default',
-      options: MODE_OPTIONS.map((m) => ({ value: m.value, name: m.name })),
-    },
-  ];
+      options: session.models.map((m) => ({
+        value: m.value,
+        name: m.name,
+        ...(m.group ? { group: m.group } : {}),
+      })),
+    };
+    // Schema allows string|boolean; omit instead of passing undefined when
+    // the snapshot has no current model.
+    if (session.modelValue) modelOption.currentValue = session.modelValue;
+    options.push(modelOption);
+  }
+  options.push({
+    id: 'mode',
+    name: 'Mode',
+    category: 'mode',
+    type: 'select',
+    currentValue: session.acpMode || 'default',
+    options: MODE_OPTIONS.map((m) => ({ value: m.value, name: m.name })),
+  });
   if (Array.isArray(session.thoughtLevels) && session.thoughtLevels.length > 0) {
     const mapped = session.thoughtLevels
       .map((v) => String(v))
@@ -405,7 +422,7 @@ async function forwardPermissionToAcp(params) {
 // ---------------------------------------------------------------------------
 // Session state & ZCode event -> ACP session/update translation
 // ---------------------------------------------------------------------------
-const sessions = new Map(); // sessionId -> { acpMode, thoughtLevel, thoughtLevels, pending, streamed, announcedTools }
+const sessions = new Map(); // sessionId -> { acpMode, thoughtLevel, thoughtLevels, models, modelValue, pending, streamed, announcedTools }
 let zcode = null;
 let shuttingDown = false;
 
@@ -538,18 +555,86 @@ function extractPromptText(blocks) {
   return parts.join('\n');
 }
 
+// Collect selectable models from a session snapshot. ZCode 0.18.4 carries the
+// model list only inside the session snapshot (settings.model.available, each
+// entry {ref:{providerId, modelId}, label, providerLabel?, description?, ...,
+// disabledReason?}). Entries with a non-empty disabledReason are not
+// selectable and are filtered out everywhere (config options + published
+// harness models).
+function extractAvailableModels(snapshot) {
+  const settings = snapshot && snapshot.settings ? snapshot.settings : {};
+  const modelSettings = settings.model && typeof settings.model === 'object' ? settings.model : {};
+  const available = Array.isArray(modelSettings.available) ? modelSettings.available : [];
+  const models = [];
+  for (const entry of available) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.disabledReason === 'string' && entry.disabledReason.trim() !== '') continue;
+    const ref = entry.ref && typeof entry.ref === 'object' ? entry.ref : null;
+    if (!ref) continue;
+    const value = encodeModelValue(ref);
+    if (!value) continue;
+    // Some models refuse session/setModel without an explicit reasoning level
+    // ("Reasoning level is required"); fall back to their first level.
+    const reasoning = entry.reasoning && typeof entry.reasoning === 'object' ? entry.reasoning : null;
+    let reasoningLevel = null;
+    if (reasoning && Array.isArray(reasoning.levels) && reasoning.levels.length > 0) {
+      if (typeof reasoning.defaultLevel === 'string' && reasoning.defaultLevel) {
+        reasoningLevel = reasoning.defaultLevel;
+      } else {
+        const first = reasoning.levels[0];
+        if (first && typeof first.value === 'string' && first.value) reasoningLevel = first.value;
+      }
+    }
+    models.push({
+      value,
+      name: typeof entry.label === 'string' && entry.label ? entry.label : value,
+      ...(typeof entry.providerLabel === 'string' && entry.providerLabel ? { group: entry.providerLabel } : {}),
+      ...(reasoningLevel ? { reasoningLevel } : {}),
+    });
+  }
+  return models;
+}
+
 function extractSnapshotMeta(snapshot) {
   const sessionObj = snapshot && snapshot.session ? snapshot.session : snapshot;
   const config = snapshot && snapshot.config ? snapshot.config : {};
-  const thoughtLevels = Array.isArray(config.thoughtLevels) ? config.thoughtLevels : [];
-  const thoughtLevel = config.thoughtLevel || (sessionObj && sessionObj.thoughtLevel) || null;
+  const settings = snapshot && snapshot.settings ? snapshot.settings : {};
+  // ZCode 0.18.4 keeps thought levels in settings.thoughtLevel.available
+  // ({value,label} entries derived from the current model's reasoning levels);
+  // config.thoughtLevels is kept as preferred source for older snapshots.
+  const settingsThought = settings.thoughtLevel && typeof settings.thoughtLevel === 'object'
+    ? settings.thoughtLevel
+    : {};
+  const thoughtLevels = Array.isArray(config.thoughtLevels) && config.thoughtLevels.length > 0
+    ? config.thoughtLevels
+    : (Array.isArray(settingsThought.available)
+      ? settingsThought.available
+        .map((e) => (e && typeof e.value === 'string' ? e.value : null))
+        .filter(Boolean)
+      : []);
+  const thoughtLevel = config.thoughtLevel
+    || (sessionObj && sessionObj.thoughtLevel)
+    || settingsThought.current
+    || null;
   const mode = (sessionObj && sessionObj.mode) || config.mode || 'build';
+  const current = modelSettingsCurrent(settings);
   return {
     sessionId: sessionObj && sessionObj.sessionId,
     acpMode: zcodeModeToAcp(mode),
     thoughtLevels,
     thoughtLevel,
+    models: extractAvailableModels(snapshot),
+    modelValue: current,
   };
+}
+
+function modelSettingsCurrent(settings) {
+  const modelSettings = settings && settings.model && typeof settings.model === 'object'
+    ? settings.model
+    : {};
+  return modelSettings.current && typeof modelSettings.current === 'object'
+    ? encodeModelValue(modelSettings.current)
+    : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -653,7 +738,7 @@ async function handleAcpMessage(msg) {
           agentInfo: {
             name: 'zcode-acp',
             title: 'ZCode',
-            version: '0.1.3',
+            version: '0.2.0',
           },
           agentCapabilities: {
             loadSession: false,
@@ -700,6 +785,8 @@ async function handleAcpMessage(msg) {
         acpMode: meta.acpMode,
         thoughtLevel: meta.thoughtLevel,
         thoughtLevels: meta.thoughtLevels,
+        models: meta.models,
+        modelValue: meta.modelValue,
         pending: null,
         streamed: false,
         announcedTools: new Set(),
@@ -749,6 +836,8 @@ async function handleAcpMessage(msg) {
         acpMode: meta.acpMode,
         thoughtLevel: meta.thoughtLevel,
         thoughtLevels: meta.thoughtLevels,
+        models: meta.models,
+        modelValue: meta.modelValue,
         pending: null,
         streamed: false,
         announcedTools: new Set(),
@@ -787,7 +876,35 @@ async function handleAcpMessage(msg) {
       const session = sessions.get(sessionId);
       if (!session) throw new Error(`unknown session: ${sessionId}`);
 
-      if (configId === 'mode') {
+      if (configId === 'model') {
+        const raw = String(value ?? '');
+        const ref = parseModelValue(raw);
+        if (!ref) {
+          throw new Error(`invalid model value "${raw.slice(0, 100)}": expected "providerId/modelId"`);
+        }
+        // session/setModel returns the full new snapshot; thought levels are
+        // derived from the current model's reasoning levels, so the whole
+        // config-option set must be rebuilt from it (cascading update).
+        const target = Array.isArray(session.models)
+          ? session.models.find((m) => m.value === raw)
+          : null;
+        const modelParams = { providerId: ref.providerId, modelId: ref.modelId };
+        if (target && target.reasoningLevel) {
+          modelParams.options = { reasoningLevel: target.reasoningLevel };
+        }
+        const snapshot = await zcode.request('session/setModel', { sessionId, model: modelParams });
+        const meta = extractSnapshotMeta(snapshot);
+        session.acpMode = meta.acpMode;
+        session.thoughtLevel = meta.thoughtLevel;
+        session.thoughtLevels = meta.thoughtLevels;
+        // setModel response snapshots carry a trimmed model list (only the
+        // current model in ZCode 0.18.4), so the full list from the previous
+        // snapshot is kept unless the new one carries multiple models.
+        if (meta.models.length > 1) {
+          session.models = meta.models;
+        }
+        session.modelValue = meta.modelValue;
+      } else if (configId === 'mode') {
         const zMode = acpModeToZCode(value);
         await zcode.request('session/setMode', { sessionId, mode: zMode });
         session.acpMode = zcodeModeToAcp(zMode);

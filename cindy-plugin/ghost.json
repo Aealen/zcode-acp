@@ -4,7 +4,7 @@
   "name": "ZCode",
   "description": "Run Cindy tasks and multi-agent team workers with the ZCode installed on this computer.",
   "whenToUse": "Use when running Cindy tasks or team workers with the local ZCode agent.",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "minCindyVersion": "0.1.170",
   "locales": {
     "en": "locales/en.json",

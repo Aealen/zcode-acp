@@ -1,4 +1,5 @@
-// 将 cindy-plugin/ 打包成标准 POSIX 路径的 .cindy 压缩包（零依赖纯 Node）
+// 将仓库根的 ACP 核心（zcode-acp.cjs / resolve-zcode.cjs / model-value.cjs）与 cindy-plugin/ 宿主包装
+// 打成包内同层扁平布局的 .cindy 压缩包（零依赖纯 Node）。包内 require('./...') 与根目录一致。
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.join(HERE, 'cindy-plugin');
+const CORE_FILES = ['zcode-acp.cjs', 'resolve-zcode.cjs', 'model-value.cjs'];
 const manifest = JSON.parse(fs.readFileSync(path.join(SRC_DIR, 'ghost.json'), 'utf8'));
 const OUT_FILE = path.join(HERE, `${manifest.id}-${manifest.version}.cindy`);
 
@@ -31,7 +33,10 @@ function walkFiles(dir, prefix = '') {
   return out;
 }
 
-const files = walkFiles(SRC_DIR);
+const files = [
+  ...CORE_FILES.map((name) => ({ rel: name, full: path.join(HERE, name) })),
+  ...walkFiles(SRC_DIR),
+];
 const localParts = [];
 const centralParts = [];
 let offset = 0;

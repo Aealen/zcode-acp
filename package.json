@@ -7,6 +7,7 @@
     "demo:sdk": "node sdk-client.mjs",
     "test:cindy": "node test-cindy-acp.mjs",
     "test:mcp:live": "node test-mcp-live.mjs",
+    "test:session:live": "node test-session-live.mjs",
     "pack:cindy": "node pack-cindy.mjs"
   },
   "dependencies": {

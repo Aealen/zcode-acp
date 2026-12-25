@@ -9,8 +9,6 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.join(HERE, 'cindy-plugin');
 const CORE_FILES = ['zcode-acp.cjs', 'resolve-zcode.cjs', 'model-value.cjs'];
-const manifest = JSON.parse(fs.readFileSync(path.join(SRC_DIR, 'ghost.json'), 'utf8'));
-const OUT_FILE = path.join(HERE, `${manifest.id}-${manifest.version}.cindy`);
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -20,6 +18,117 @@ function crc32(buf) {
   }
   return (c ^ 0xffffffff) >>> 0;
 }
+
+// Read back a packed .cindy archive: parse the end-of-central-directory record,
+// walk every central directory entry, inflate its payload and verify CRC32 and
+// byte length. Returns { files, sha256 } or throws on any mismatch.
+function verifyCindyPackage(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const minEocd = 22;
+  if (buf.length < minEocd) throw new Error('file is too small to be a zip archive');
+  let eocdPos = -1;
+  const scanStart = Math.max(0, buf.length - minEocd - 0xffff);
+  for (let i = buf.length - minEocd; i >= scanStart; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(i + 20);
+      if (i + minEocd + commentLen === buf.length) {
+        eocdPos = i;
+        break;
+      }
+    }
+  }
+  if (eocdPos < 0) throw new Error('end of central directory record not found');
+  const totalEntries = buf.readUInt16LE(eocdPos + 10);
+  const centralSize = buf.readUInt32LE(eocdPos + 12);
+  const centralOffset = buf.readUInt32LE(eocdPos + 16);
+  if (centralOffset + centralSize > buf.length) {
+    throw new Error('central directory extends past end of file');
+  }
+
+  let pos = centralOffset;
+  const names = [];
+  for (let index = 0; index < totalEntries; index++) {
+    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error(`central directory header #${index} is invalid`);
+    }
+    const method = buf.readUInt16LE(pos + 10);
+    const expectedCrc = buf.readUInt32LE(pos + 16);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const uncompSize = buf.readUInt32LE(pos + 24);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    const headerEnd = pos + 46 + nameLen + extraLen + commentLen;
+    if (headerEnd > buf.length) throw new Error(`central directory header #${index} is truncated`);
+    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos = headerEnd;
+
+    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error(`local file header for ${name} is invalid`);
+    }
+    const localNameLen = buf.readUInt16LE(localOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    if (localOffset + 30 + localNameLen > buf.length) {
+      throw new Error(`local file header for ${name} is truncated`);
+    }
+    const localName = buf.subarray(localOffset + 30, localOffset + 30 + localNameLen).toString('utf8');
+    if (localName !== name) {
+      throw new Error(`name mismatch for ${name}: local header says ${localName}`);
+    }
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > buf.length) throw new Error(`compressed data for ${name} extends past end of file`);
+    const compressed = buf.subarray(dataStart, dataEnd);
+
+    let raw;
+    if (method === 0) {
+      raw = Buffer.from(compressed);
+    } else if (method === 8) {
+      raw = zlib.inflateRawSync(compressed);
+    } else {
+      throw new Error(`unsupported compression method ${method} for ${name}`);
+    }
+    if (raw.length !== uncompSize) {
+      throw new Error(`size mismatch for ${name}: expected ${uncompSize}, got ${raw.length}`);
+    }
+    const actualCrc = crc32(raw);
+    if (actualCrc !== expectedCrc) {
+      throw new Error(
+        `CRC32 mismatch for ${name}: expected ${expectedCrc.toString(16)}, got ${actualCrc.toString(16)}`,
+      );
+    }
+    names.push(name);
+  }
+  if (pos !== centralOffset + centralSize) {
+    throw new Error('central directory size does not match its entries');
+  }
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  return { files: names.length, sha256 };
+}
+
+const cliArgs = process.argv.slice(2);
+const verifyIndex = cliArgs.indexOf('--verify');
+if (verifyIndex >= 0) {
+  const target = cliArgs[verifyIndex + 1];
+  if (!target) {
+    console.error('Usage: node pack-cindy.mjs --verify <file.cindy>');
+    process.exit(1);
+  }
+  const targetPath = path.resolve(process.cwd(), target);
+  try {
+    const { files: count, sha256 } = verifyCindyPackage(targetPath);
+    console.log(`VERIFY OK ${count} files`);
+    console.log(`SHA-256: ${sha256}`);
+    process.exit(0);
+  } catch (err) {
+    console.error(`VERIFY FAILED: ${err && err.message ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}
+
+const manifest = JSON.parse(fs.readFileSync(path.join(SRC_DIR, 'ghost.json'), 'utf8'));
+const OUT_FILE = path.join(HERE, `${manifest.id}-${manifest.version}.cindy`);
 
 function walkFiles(dir, prefix = '') {
   const out = [];

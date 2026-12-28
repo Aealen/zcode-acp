@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>ZCode 插件设置</title>
+<link rel="stylesheet" href="/settings.css">
+<body>
+  <div class="settings-row">
+    <div class="settings-label">
+      <label for="defaultModel">默认调度模型</label>
+      <div class="settings-hint">未在任务中选择模型时，ZCode 使用这里的默认模型。任务里显式选择的模型优先。</div>
+    </div>
+    <div class="settings-control">
+      <select id="defaultModel" aria-label="默认调度模型">
+        <option value="">跟随 ZCode 默认模型</option>
+      </select>
+      <button id="refresh" type="button">刷新模型列表</button>
+    </div>
+  </div>
+  <div class="settings-actions">
+    <button id="save" type="button">保存默认模型</button>
+    <span id="status" role="status"></span>
+  </div>
+  <script src="/settings.js"></script>
+</body>
+</html>

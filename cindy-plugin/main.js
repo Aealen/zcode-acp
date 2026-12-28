@@ -10,8 +10,38 @@
   var LIST_MODELS_TIMEOUT_MS = 30000;
   var MAX_PUBLISHED_MODELS = 200;
   var MODES = ['default', 'acceptEdits', 'auto', 'plan'];
+  var SETTINGS_CHANNEL = 'zcode-acp-settings';
   var locale = 'en';
   var inflight = null;
+  var defaultModelInflight = null;
+
+  // Mirror the default model chosen on the plugin settings page (/kv) into
+  // the shared settings file read by zcode-acp.cjs when creating a session.
+  function syncDefaultModel() {
+    if (typeof cindy === 'undefined' || !cindy.node || typeof cindy.node.request !== 'function') {
+      return Promise.resolve();
+    }
+    if (defaultModelInflight) return defaultModelInflight;
+    defaultModelInflight = fetch('/kv')
+      .then(function (res) {
+        return res && res.ok ? res.json() : {};
+      })
+      .then(function (cfg) {
+        var model = cfg && typeof cfg.defaultModel === 'string' ? cfg.defaultModel : '';
+        return cindy.node.request({
+          method: 'setDefaultModel',
+          params: { model: model },
+          timeoutMs: 5000,
+        });
+      })
+      .catch(function () {
+        return null;
+      })
+      .finally(function () {
+        defaultModelInflight = null;
+      });
+    return defaultModelInflight;
+  }
 
   function pickLocale(ctx) {
     var raw = ctx && (ctx.locale || ctx.language);
@@ -63,6 +93,9 @@
       };
       if (typeof result.version === 'string' && result.version) {
         entry.version = result.version.slice(0, 64);
+      }
+      if (Array.isArray(result.models) && result.models.length > 0) {
+        entry.models = result.models;
       }
       return entry;
     }
@@ -132,10 +165,25 @@
         return;
       }
       if (msg.type === 'harnesses-refresh-requested') {
+        syncDefaultModel();
         detectAndPublish();
       }
     });
   }
 
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      var settingsChannel = new BroadcastChannel(SETTINGS_CHANNEL);
+      settingsChannel.onmessage = function (ev) {
+        if (ev && ev.data && ev.data.type === 'default-model-changed') {
+          syncDefaultModel();
+        }
+      };
+    } catch (err) {
+      // BroadcastChannel is optional; settings sync also runs on plugin startup.
+    }
+  }
+
+  syncDefaultModel();
   detectAndPublish();
 })();

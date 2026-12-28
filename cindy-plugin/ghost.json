@@ -4,9 +4,11 @@
   "name": "ZCode",
   "description": "Run Cindy tasks and multi-agent team workers with the ZCode installed on this computer.",
   "whenToUse": "Use when running Cindy tasks or team workers with the local ZCode agent.",
-  "version": "0.2.2",
+  "version": "0.2.3",
+  "releaseNotes": "相较 0.2.2：\n- 修复模型列表未发布到 Cindy 的问题，现在可在模型选择器中看到并选择本机 ZCode 提供的模型。\n- 插件详情页新增「默认调度模型」设置：未在任务中选择模型时使用该模型，任务中显式选择的模型优先；从下一个新建会话生效。\n- 修复额度不足或余额不足时被错误提示为「ZCode 需要登录」的问题，现在会显示真实的上游错误。\n- 优化设置页暗色模式可读性与控件样式。\n- 更新后请重新加载插件，并打开模型选择器刷新模型列表。",
   "minCindyVersion": "0.1.170",
   "icon": "assets/icon.png",
+  "settingsHtml": "settings.html",
   "locales": {
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import vm from 'node:vm';
 import os from 'node:os';
 import { probeZCode, spawnZCodeAppServer, listZCodeModels, parseZCodeInstallLocation as parse } from './resolve-zcode.cjs';
 import path from 'node:path';
@@ -58,7 +59,9 @@ function createJsonRpcClient(scriptPath, options = {}) {
         } else p.resolve(msg.result);
       } else if (msg.method === 'session/update') {
         events.push({ type: 'update', update: msg.params.update });
-        updates.push(msg.params.update);
+        // _sessionId rides along so tests can assert the ACP session id a
+        // notification was sent on (it must survive a rewind).
+        updates.push(Object.assign({ _sessionId: msg.params.sessionId }, msg.params.update));
         if (quiet) continue;
         const u = msg.params.update;
         if (u.sessionUpdate === 'agent_message_chunk') process.stdout.write(u.content.text);
@@ -486,10 +489,51 @@ async function testProviderPaths() {
   }
 }
 
+// main.js 的 PUT /harnesses 必须把 listModels 探测到的模型清单发布出去，
+// 否则 Cindy 的模型选择器只能看到默认模型，无法在插件详情/模型选择器切换执行模型。
+async function testMainHarnessPublish() {
+  const src = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
+  let published = null;
+  const calls = [];
+  const ctx = {
+    Promise,
+    setTimeout,
+    clearTimeout,
+    console,
+    cindy: {
+      node: {
+        request: async (req) => {
+          calls.push(req.method);
+          if (req.method === 'detect') return { ok: true, result: { available: true, version: '0.18.4' } };
+          if (req.method === 'listModels') {
+            return { ok: true, result: { models: [{ id: 'p/m', name: 'M', description: 'D', group: 'G' }] } };
+          }
+          return { ok: false };
+        },
+      },
+      onHostMessage: () => {},
+    },
+    fetch: async (url, opts) => {
+      published = { url, body: JSON.parse(opts.body) };
+      return { ok: true };
+    },
+  };
+  vm.runInNewContext(src, ctx);
+  for (let i = 0; i < 100 && !published; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(published, 'main.js did not publish harnesses');
+  const entry = published.body.harnesses[0];
+  assert.equal(entry.id, 'zcode');
+  assert.equal(entry.available, true);
+  assert.deepEqual(entry.models, [{ id: 'p/m', name: 'M', description: 'D', group: 'G' }]);
+  assert.deepEqual(calls, ['detect', 'listModels']);
+  console.log('Plugin main: harness models published passed');
+}
+
 testRegistryParser();
 console.log('Registry parser tests passed');
 await testProviderPaths();
 console.log('Provider path tests passed');
+await testMainHarnessPublish();
 if (process.argv.includes('--resolver-only')) process.exit(0);
 
 // 用假 zcode.cjs 记录 session/create 与 session/resume 实际收到的 params，
@@ -521,6 +565,7 @@ async function testMcpForwarding() {
     let heldTurn = null;
     let pendingUserInput = null;
     let turnCounter = 0;
+    const forkCounts = new Map();
     function emitEvent(sessionId, type, payload, turnId) {
       const params = { eventId: 'evt-' + Math.random().toString(36).slice(2), sessionId: sessionId, type: type, payload: payload };
       if (turnId) params.turnId = turnId;
@@ -550,6 +595,7 @@ async function testMcpForwarding() {
       'provider/refreshRegistry': { code: -32019, message: 'fake provider refresh unavailable', data: { area: 'provider' } },
       'provider/testModelConnectivity': { code: -32018, message: 'fake provider connectivity unavailable', data: { area: 'provider' } },
       'provider/updateAccountConfig': { code: -32018, message: 'fake provider config unavailable', data: { area: 'provider' } },
+      'workspace/generateText': { code: -32005, message: 'fake generate failure', data: { area: 'generate' } },
     };
     const MOCK_STRING_ERRORS = {
       'session/fork': { code: 'ModelNotFound', message: 'model not found: mock/missing' },
@@ -576,7 +622,7 @@ async function testMcpForwarding() {
     }
     function pickMockError(method, params) {
       if (paramsContainValue(params, 'fake-error-numeric', 0)) {
-        return MOCK_NUMERIC_ERRORS[method] || { code: -32000, message: 'fake numeric failure' };
+        return MOCK_NUMERIC_ERRORS[method] || { code: -32004, message: 'fake numeric failure' };
       }
       if (paramsContainValue(params, 'fake-error-string', 0)) {
         return MOCK_STRING_ERRORS[method] || { code: 'ModelNotFound', message: 'model not found: mock/missing' };
@@ -920,13 +966,19 @@ async function testMcpForwarding() {
           if (err) send({ id: msg.id, error: err });
           else {
             const sid = msg.params && msg.params.sessionId;
+            // Real ZCode mints a new id per fork. Keep the first one stable
+            // for the zcode/forkSession assertions and number the rest, so a
+            // fork followed by a rewind of the same source does not collide.
+            const count = (forkCounts.get(sid) || 0) + 1;
+            forkCounts.set(sid, count);
+            const forkedId = count > 1 ? 'forked-' + sid + '-' + count : 'forked-' + sid;
             send({ id: msg.id, result: {
-              forkedSessionId: 'forked-' + sid,
+              forkedSessionId: forkedId,
               parentSessionId: sid,
               targetMessageId: 'msg-target',
               targetCheckpointId: 'cp-target',
               response: 'forked ok',
-              snapshot: { sessionId: 'forked-' + sid, secret: 'must-not-leak-snapshot', messages: [{ secret: 'must-not-leak-message' }] },
+              snapshot: { sessionId: forkedId, secret: 'must-not-leak-snapshot', messages: [{ secret: 'must-not-leak-message' }] },
               extraTop: 'must-not-leak-extra',
             } });
           }
@@ -1080,6 +1132,17 @@ async function testMcpForwarding() {
             ...(msg.params.trusted === true ? {} : { reasonCode: 'workspace_mcp_declaration_changed' }),
             unknownTop: 'must-not-leak-trust-top',
           } });
+        } else if (msg.method === 'workspace/generateText') {
+          const err = pickMockError(msg.method, msg.params);
+          if (err) send({ id: msg.id, error: err });
+          else send({ id: msg.id, result: {
+            text: 'generated: ok',
+            selection: msg.params.selection,
+            toolCalls: [],
+            finishReason: 'stop',
+            usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5, secret: 'must-not-leak-usage' },
+            secret: 'must-not-leak-generate-top',
+          } });
         } else if (msg.method === 'provider/refreshRegistry') {
           const err = pickMockError(msg.method, msg.params);
           if (err) send({ id: msg.id, error: err });
@@ -1114,7 +1177,9 @@ async function testMcpForwarding() {
           } else {
           const turnId = 'turn-' + (++turnCounter);
           send({ id: msg.id, result: { sessionId: sid, accepted: true, stateRevision: 1 } });
-          emitEvent(sid, 'turn.started', { turnNumber: turnCounter, input: content, ...(inputId ? { inputId: inputId } : {}) }, turnId);
+          // Real ZCode names the turn's user message here; zcode-acp keeps it
+          // as the user side of the turn's ACP cursor.
+          emitEvent(sid, 'turn.started', { turnNumber: turnCounter, input: content, messageId: 'msg-user-' + turnCounter, ...(inputId ? { inputId: inputId } : {}) }, turnId);
           if (content.indexOf('__hold__') >= 0) {
             heldTurn = { sessionId: sid, turnId: turnId, inputId: inputId, stopping: false };
           } else if (content.indexOf('__userinput__') >= 0) {
@@ -1185,6 +1250,10 @@ async function testMcpForwarding() {
             emitEvent(sid, 'tool.updated', { kind: 'error', toolCallId: 'call_err_1', toolName: 'Bash', error: { code: 'E_BOOM', message: 'boom error' } }, turnId);
             emitTurnCompleted(sid, 'success', 'tool error done', turnId, inputId);
           } else {
+            // Real ZCode streams the assistant message id on model.streaming;
+            // zcode-acp anchors the turn's ACP cursor on it. The completed
+            // response is the same text, so clients see one chunk either way.
+            emitEvent(sid, 'model.streaming', { kind: 'text_delta', delta: 'fake ok', done: false, assistantMessageId: 'msg-asst-' + turnCounter }, turnId);
             emitTurnCompleted(sid, 'success', 'fake ok', turnId, inputId);
           }
           }
@@ -1421,7 +1490,7 @@ async function testMcpForwarding() {
     // a) initialize 能力声明 + session/new 非空混合列表：白名单精确转换（无 _meta）
     await runWithPlugin({}, async (client, init, recordFile) => {
       assert.deepEqual(init.agentCapabilities.mcpCapabilities, { http: true, sse: false });
-      assert.equal(init.agentInfo.version, '0.2.2');
+      assert.equal(init.agentInfo.version, '0.2.3');
       assert.equal(init.agentCapabilities.loadSession, true);
       assert.deepEqual(init.agentCapabilities.promptCapabilities, { image: false, audio: false, embeddedContext: false });
       assert.deepEqual(init.agentCapabilities.sessionCapabilities, {
@@ -1430,6 +1499,8 @@ async function testMcpForwarding() {
         close: {},
         additionalDirectories: {},
         systemPrompt: {},
+        fork: {},
+        rewind: {},
       });
       const zcodeMeta = init._meta.zcode;
       assert.equal(zcodeMeta.sessionListSupported, true);
@@ -1437,7 +1508,8 @@ async function testMcpForwarding() {
       const declaredExtensions = zcodeMeta.extensions;
       assert.ok(declaredExtensions && typeof declaredExtensions === 'object');
       const expectedExtensionMethods = [
-        'zcode/listSessions', 'zcode/forkSession', 'zcode/compactSession', 'zcode/sessionMessages',
+        'zcode/listSessions', 'zcode/forkSession', 'zcode/compactSession', 'zcode/generateText',
+        'zcode/sessionMessages',
         'zcode/sessionEvents', 'zcode/sessionUsage', 'zcode/usageStats', 'zcode/sessionSubagents',
         'zcode/sessionGoal', 'zcode/sessionTodos', 'zcode/cancelBackgroundTask',
         'zcode/mcpList', 'zcode/mcpReadResource', 'zcode/mcpTrust',
@@ -1448,6 +1520,7 @@ async function testMcpForwarding() {
         'zcode/listSessions': 'session/list',
         'zcode/forkSession': 'session/fork',
         'zcode/compactSession': 'session/compact',
+        'zcode/generateText': 'workspace/generateText',
         'zcode/sessionMessages': 'session/messages',
         'zcode/sessionEvents': 'session/events',
         'zcode/sessionUsage': 'session/usage',
@@ -1474,10 +1547,12 @@ async function testMcpForwarding() {
       assert.ok(typeof declaredExtensions['zcode/sessionTodos'].note === 'string' && declaredExtensions['zcode/sessionTodos'].note.length > 0);
       assert.deepEqual(
         Object.keys(zcodeMeta.unavailable).sort(),
-        ['session/archive', 'session/delete', 'session/rewind', 'session/setTitle', 'todo/*'].sort(),
+        ['session/archive', 'session/delete', 'session/setTitle', 'todo/*'].sort(),
       );
       for (const reason of Object.values(zcodeMeta.unavailable)) {
         assert.ok(typeof reason === 'string' && reason.length > 0, 'unavailable entry must carry a reason');
+        // Hand-kept record, not tied to one probed ZCode build.
+        assert.ok(!/0\.\d+\.\d+/.test(reason), 'unavailable reason must not pin a ZCode version');
       }
       // sessionCapabilities must not advertise rename/delete (ZCode has no API).
       assert.ok(!('delete' in init.agentCapabilities.sessionCapabilities));
@@ -1815,14 +1890,14 @@ async function testMcpForwarding() {
       await client.request('zcode/listSessions', { sessionIds: [], limit: 0, extra: 'drop' });
       assert.deepEqual(paramsOf(recordFile, 'session/list'), {});
 
-      // ZCode 错误透传（zcode/listSessions 统一 -32000）
+      // ZCode 错误透传（zcode/listSessions 统一 -32603）
       await expectRpcError(
         client.request('zcode/listSessions', { workspace: { workspacePath: 'fake-error-numeric' } }),
-        { code: -32000, messageIncludes: ['fake numeric failure'] },
+        { code: -32603, messageIncludes: ['fake numeric failure'] },
       );
       await expectRpcError(
         client.request('zcode/listSessions', { workspace: { workspacePath: 'fake-error-string' } }),
-        { code: -32000, messageIncludes: ['ModelNotFound', 'model not found: mock/missing'] },
+        { code: -32603, messageIncludes: ['ModelNotFound', 'model not found: mock/missing'] },
       );
     });
     console.log('Session info: zcode/listSessions whitelist passed');
@@ -1864,10 +1939,10 @@ async function testMcpForwarding() {
       const legacy = await client.request('zcode/listSessions');
       assert.equal(legacy.sessions.length, 3);
       assert.ok(legacy.sessions[0].workspace, 'zcode/listSessions must keep its whitelist shape');
-      // 上游错误经标准 session/list 以 -32000 透传 message（不带结构化 data）
+      // 上游错误经标准 session/list 以 -32603 透传 message（不带结构化 data）
       await expectRpcError(
         client.request('session/list', { cwd: 'fake-error-string' }),
-        { code: -32000, messageIncludes: ['ModelNotFound', 'model not found: mock/missing'] },
+        { code: -32603, messageIncludes: ['ModelNotFound', 'model not found: mock/missing'] },
       );
     });
     console.log('ACP session/list: whitelist + cwd filter + cursor rejection passed');
@@ -2081,7 +2156,7 @@ async function testMcpForwarding() {
       await assert.rejects(
         () => client.request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: 'second' }] }),
         (err) => {
-          assert.ok(err.message.includes('-32000'), `expected -32000: ${err.message}`);
+          assert.ok(err.message.includes('-32603'), `expected -32603: ${err.message}`);
           assert.ok(err.message.includes('in progress'), `expected explicit busy message: ${err.message}`);
           return true;
         },
@@ -2357,7 +2432,7 @@ async function testMcpForwarding() {
         code: -32009, messageIncludes: ['fake fork revision mismatch'], data: { currentRevision: 5 },
       });
       await expectRpcError(client.request('zcode/forkSession', { sessionId: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['ModelNotFound', 'model not found: mock/missing'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound', 'model not found: mock/missing'], data: { zcodeCode: 'ModelNotFound' },
       });
 
       // --- zcode/compactSession ---
@@ -2396,7 +2471,7 @@ async function testMcpForwarding() {
         code: -32010, messageIncludes: ['fake compact turn running'], data: { reason: 'turn_running' },
       });
       await expectRpcError(client.request('zcode/compactSession', { sessionId: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
       });
 
       // --- zcode/sessionMessages ---
@@ -2431,7 +2506,7 @@ async function testMcpForwarding() {
         code: -32004, messageIncludes: ['fake messages failure'], data: { area: 'messages' },
       });
       await expectRpcError(client.request('zcode/sessionMessages', { sessionId: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
       });
 
       // --- zcode/sessionEvents ---
@@ -2461,7 +2536,7 @@ async function testMcpForwarding() {
         code: -32004, messageIncludes: ['fake events failure'], data: { area: 'events' },
       });
       await expectRpcError(client.request('zcode/sessionEvents', { sessionId: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
       });
 
       // --- zcode/sessionUsage ---
@@ -2487,7 +2562,7 @@ async function testMcpForwarding() {
         code: -32004, messageIncludes: ['fake usage failure'], data: { area: 'usage' },
       });
       await expectRpcError(client.request('zcode/sessionUsage', { sessionId: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
       });
 
       // --- zcode/usageStats ---
@@ -2517,7 +2592,7 @@ async function testMcpForwarding() {
         code: -32019, messageIncludes: ['fake stats unavailable'], data: { area: 'stats' },
       });
       await expectRpcError(client.request('zcode/usageStats', { range: '7d', timeZone: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['InvalidStatsRequest', 'stats request rejected'], data: { zcodeCode: 'InvalidStatsRequest' },
+        code: -32603, messageIncludes: ['InvalidStatsRequest', 'stats request rejected'], data: { zcodeCode: 'InvalidStatsRequest' },
       });
 
       // --- zcode/sessionSubagents ---
@@ -2561,7 +2636,7 @@ async function testMcpForwarding() {
         code: -32004, messageIncludes: ['fake subagents failure'], data: { area: 'subagents' },
       });
       await expectRpcError(client.request('zcode/sessionSubagents', { sessionId: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
       });
 
       // --- zcode/sessionGoal ---
@@ -2597,7 +2672,7 @@ async function testMcpForwarding() {
         code: -32009, messageIncludes: ['fake goal revision mismatch'], data: { expectedRevision: 2 },
       });
       await expectRpcError(client.request('zcode/sessionGoal', { sessionId: 'fake-error-string', action: 'show' }), {
-        code: -32000, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
       });
 
       // --- zcode/sessionTodos (derived from session/read, never todo/checklist) ---
@@ -2633,7 +2708,7 @@ async function testMcpForwarding() {
         code: -32004, messageIncludes: ['fake session/read failure'],
       });
       await expectRpcError(client.request('zcode/sessionTodos', { sessionId: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['ModelNotFound', 'model not found: mock/missing'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound', 'model not found: mock/missing'], data: { zcodeCode: 'ModelNotFound' },
       });
       await expectRpcError(client.request('zcode/todoChecklist', { sessionId: 'fake-rich' }), {
         code: -32601, messageIncludes: ['method not found'],
@@ -2666,7 +2741,7 @@ async function testMcpForwarding() {
         code: -32031, messageIncludes: ['fake background task not cancellable'], data: { taskId: 'task-x' },
       });
       await expectRpcError(client.request('zcode/cancelBackgroundTask', { sessionId: 'fake-error-string', taskId: 't' }), {
-        code: -32000, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
+        code: -32603, messageIncludes: ['ModelNotFound'], data: { zcodeCode: 'ModelNotFound' },
       });
     });
     console.log('zcode/* extensions (session-scoped): whitelist + return + error passthrough passed');
@@ -2782,7 +2857,7 @@ async function testMcpForwarding() {
         code: -32018, messageIncludes: ['fake mcp list failure'], data: { area: 'mcp' },
       });
       await expectRpcError(client.request('zcode/mcpList', { workspace: { workspacePath: 'fake-error-string' } }), {
-        code: -32000, messageIncludes: ['InvalidMcpRequest', 'mcp request rejected'], data: { zcodeCode: 'InvalidMcpRequest' },
+        code: -32603, messageIncludes: ['InvalidMcpRequest', 'mcp request rejected'], data: { zcodeCode: 'InvalidMcpRequest' },
       });
 
       // --- zcode/mcpReadResource ---
@@ -2840,7 +2915,7 @@ async function testMcpForwarding() {
         code: -32018, messageIncludes: ['fake mcp read failure'], data: { area: 'mcp' },
       });
       await expectRpcError(client.request('zcode/mcpReadResource', { ...baseRead, workspace: { workspacePath: 'fake-error-string' } }), {
-        code: -32000, messageIncludes: ['InvalidMcpRequest', 'mcp request rejected'], data: { zcodeCode: 'InvalidMcpRequest' },
+        code: -32603, messageIncludes: ['InvalidMcpRequest', 'mcp request rejected'], data: { zcodeCode: 'InvalidMcpRequest' },
       });
 
       // --- zcode/mcpTrust ---
@@ -2876,7 +2951,7 @@ async function testMcpForwarding() {
         code: -32018, messageIncludes: ['fake trust failure'], data: { area: 'trust' },
       });
       await expectRpcError(client.request('zcode/mcpTrust', { ...trustBase, workspace: { workspacePath: 'fake-error-string' } }), {
-        code: -32000, messageIncludes: ['InvalidTrustRequest', 'trust request rejected'], data: { zcodeCode: 'InvalidTrustRequest' },
+        code: -32603, messageIncludes: ['InvalidTrustRequest', 'trust request rejected'], data: { zcodeCode: 'InvalidTrustRequest' },
       });
 
       // --- zcode/providerRefreshRegistry ---
@@ -2899,7 +2974,7 @@ async function testMcpForwarding() {
         code: -32019, messageIncludes: ['fake provider refresh unavailable'], data: { area: 'provider' },
       });
       await expectRpcError(client.request('zcode/providerRefreshRegistry', { reason: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['InvalidProviderRequest', 'provider refresh rejected'], data: { zcodeCode: 'InvalidProviderRequest' },
+        code: -32603, messageIncludes: ['InvalidProviderRequest', 'provider refresh rejected'], data: { zcodeCode: 'InvalidProviderRequest' },
       });
 
       // --- zcode/providerTestModelConnectivity ---
@@ -2946,7 +3021,7 @@ async function testMcpForwarding() {
       await expectRpcError(client.request('zcode/providerTestModelConnectivity', {
         ...connBase, workspace: { workspacePath: 'fake-error-string' },
       }), {
-        code: -32000, messageIncludes: ['InvalidProviderRequest', 'provider connectivity rejected'], data: { zcodeCode: 'InvalidProviderRequest' },
+        code: -32603, messageIncludes: ['InvalidProviderRequest', 'provider connectivity rejected'], data: { zcodeCode: 'InvalidProviderRequest' },
       });
 
       // --- zcode/providerUpdateAccountConfig ---
@@ -2995,7 +3070,7 @@ async function testMcpForwarding() {
         code: -32018, messageIncludes: ['fake provider config unavailable'], data: { area: 'provider' },
       });
       await expectRpcError(client.request('zcode/providerUpdateAccountConfig', { ...minimalUpdate, revision: 'fake-error-string' }), {
-        code: -32000, messageIncludes: ['InvalidProviderRequest', 'provider config rejected'], data: { zcodeCode: 'InvalidProviderRequest' },
+        code: -32603, messageIncludes: ['InvalidProviderRequest', 'provider config rejected'], data: { zcodeCode: 'InvalidProviderRequest' },
       });
 
       // --- 未登记方法 / 非对象 params ---
@@ -3032,6 +3107,131 @@ async function testMcpForwarding() {
       process.env.ZCODE_CJS = savedCjs;
     }
     console.log('Model listing: failure path passed');
+
+    // ---- Session extensions, cursors, fork, rewind, generateText ----
+    await runWithPlugin({}, async (client, _init, rec) => {
+      const updates2 = client.updates;
+      const cursorsNow = () => updates2.filter((u) => u.sessionUpdate === 'cursor_update');
+
+      // _meta.zcode.toolAllowlist reaches ZCode session/create; title generation
+      // is switched off by default (one saved model call per session).
+      const created2 = await client.request('session/new', {
+        cwd: root,
+        _meta: { zcode: { toolAllowlist: ['Read', 'Glob', 'Grep'], toolDenylist: ['Bash'] } },
+      });
+      const sid2 = created2.sessionId;
+      const create2 = paramsOf(rec, 'session/create');
+      assert.deepEqual(create2.toolAllowlist, ['Read', 'Glob', 'Grep']);
+      assert.deepEqual(create2.toolDenylist, ['Bash']);
+      assert.equal(create2.titleGenerationEnabled, false, 'titleGenerationEnabled must default to false');
+      // Conflicting lists are rejected before reaching ZCode.
+      await expectInvalidParams(
+        client.request('session/new', { cwd: root, _meta: { zcode: { toolAllowlist: ['Read'], toolDenylist: ['Read'] } } }),
+        'both toolAllowlist and toolDenylist',
+      );
+      // toolAllowlist on resume is forwarded too.
+      await client.request('session/load', { sessionId: sid2, cwd: root, _meta: { zcode: { toolAllowlist: ['Read'] } } });
+      const resume2 = paramsOf(rec, 'session/resume');
+      assert.deepEqual(resume2.toolAllowlist, ['Read']);
+      assert.equal(resume2.toolDenylist, undefined, 'resume must not inherit a denylist it was not given');
+
+      // Without session.cursors no cursor_update is sent, but the list is kept.
+      await client.request('session/prompt', { sessionId: sid2, prompt: [{ type: 'text', text: 'one' }] });
+      assert.equal(cursorsNow().length, 0, 'cursor_update needs clientCapabilities.session.cursors');
+
+      // zcode/generateText: session-scoped, reasoning level from the catalog.
+      const gen = await client.request('zcode/generateText', { sessionId: sid2, prompt: 'hi' });
+      assert.equal(gen.text, 'generated: ok');
+      assert.equal(gen.finishReason, 'stop');
+      assert.deepEqual(gen.usage, { inputTokens: 3, outputTokens: 2, totalTokens: 5 });
+      assert.equal(JSON.stringify(gen).includes('must-not-leak'), false, 'generateText result must be rebuilt from a whitelist');
+      const genParams = paramsOf(rec, 'workspace/generateText');
+      assert.ok(genParams.selection && genParams.selection.providerId, 'selection comes from the session model');
+      assert.equal(typeof genParams.selection.options.reasoningLevel, 'string', 'reasoningLevel is filled from the model catalog');
+      assert.equal(genParams.querySource, 'zcode_acp_generate_text');
+      assert.equal(genParams.workspace.workspacePath, root, 'workspace falls back to the session cwd');
+      // messages form + explicit model/level/querySource/operationId
+      const gen2 = await client.request('zcode/generateText', {
+        sessionId: sid2, messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'u' }],
+        reasoningLevel: 'high', querySource: 'test', operationId: 'op-1', maxOutputTokens: 10,
+      });
+      assert.equal(gen2.text, 'generated: ok');
+      const genParams2 = paramsOf(rec, 'workspace/generateText');
+      assert.deepEqual(genParams2.messages, [{ role: 'system', content: 's' }, { role: 'user', content: 'u' }]);
+      assert.equal(genParams2.selection.options.reasoningLevel, 'high');
+      assert.equal(genParams2.querySource, 'test');
+      assert.equal(genParams2.operationId, 'op-1');
+      assert.equal(genParams2.maxOutputTokens, 10);
+      // Validation
+      await expectInvalidParams(client.request('zcode/generateText', { sessionId: sid2, prompt: 'x', messages: [{ role: 'user', content: 'y' }] }), 'exactly one of prompt or messages');
+      await expectInvalidParams(client.request('zcode/generateText', { sessionId: sid2 }), 'exactly one of prompt or messages');
+      await expectInvalidParams(client.request('zcode/generateText', { sessionId: sid2, messages: [{ role: 'tool', content: 'y', toolCallId: 't' }] }), 'messages[0]');
+      await expectInvalidParams(client.request('zcode/generateText', { sessionId: sid2, prompt: 'x', model: 'not-a-model-value' }), 'providerId/modelId');
+      await expectInvalidParams(client.request('zcode/generateText', { sessionId: sid2, prompt: 'x', extra: 1 }), 'unknown parameter');
+      await expectRpcError(client.request('zcode/generateText', { sessionId: 'nope', prompt: 'x' }), { code: -32002 });
+      // ZCode error passthrough (numeric code kept as-is; marker rides in prompt)
+      await expectRpcError(client.request('zcode/generateText', { sessionId: sid2, prompt: 'fake-error-numeric' }), { code: -32005, messageIncludes: ['fake generate failure'] });
+      console.log('zcode/generateText: catalog defaults + validation + passthrough passed');
+    });
+    console.log('Session extensions: toolAllowlist/toolDenylist + titleGenerationEnabled + generateText passed');
+
+    // ---- cursors + fork + rewind (client advertises session.cursors/rewind) ----
+    await runWithPlugin({}, async (client, _init, rec) => {
+      const ups = client.updates;
+      const cursorIds = () => ups.filter((u) => u.sessionUpdate === 'cursor_update').map((u) => u.cursorId);
+      const forkRecords = () => recordsOf(rec, 'session/fork');
+      const { sessionId: sid } = await client.request('session/new', { cwd: root });
+      await client.request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: 'first' }] });
+      await client.request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: 'second' }] });
+      assert.deepEqual(cursorIds(), ['cur-1', 'cur-2']);
+      const cur1 = ups.find((u) => u.sessionUpdate === 'cursor_update' && u.cursorId === 'cur-1');
+      assert.deepEqual(cur1.anchor, { type: 'agent_message', messageId: 'msg-asst-1', position: 'after' });
+      assert.deepEqual(cur1.capabilities, { fork: {}, rewind: {} });
+      assert.equal(cur1._sessionId, sid);
+
+      // fork at cur-1: new ACP session, ZCode fork targeted at that turn's assistant message.
+      const before = ups.length;
+      const forked = await client.request('session/fork', { sessionId: sid, cursorId: 'cur-1', cwd: root });
+      assert.ok(forked.sessionId && forked.sessionId !== sid);
+      assert.ok(forked.modes && Array.isArray(forked.configOptions) && forked.configOptions.length > 0);
+      const forkParams = forkRecords()[forkRecords().length - 1].params;
+      assert.deepEqual(forkParams.target, { kind: 'message', messageId: 'msg-asst-1' });
+      assert.equal(forkParams.sessionId, sid);
+      // The fork inherits no cursors.
+      assert.equal(ups.slice(before).filter((u) => u.sessionUpdate === 'cursor_update' && u._sessionId === forked.sessionId).length, 0);
+      // fork with an unknown cursor is -32602
+      await expectInvalidParams(client.request('session/fork', { sessionId: sid, cursorId: 'nope' }), 'was not announced');
+      // fork on a session without turns is -32602
+      const fresh = await client.request('session/new', { cwd: root });
+      await expectInvalidParams(client.request('session/fork', { sessionId: fresh.sessionId }), 'no completed turn');
+
+      // rewind at cur-1: same ACP id, session_rewound first, later cursors gone.
+      const beforeRw = ups.length;
+      assert.deepEqual(await client.request('session/rewind', { sessionId: sid, cursorId: 'cur-1' }), {});
+      const rwEvents = ups.slice(beforeRw).filter((u) => u.sessionUpdate === 'session_rewound');
+      assert.equal(rwEvents.length, 1);
+      assert.equal(rwEvents[0].cursorId, 'cur-1');
+      assert.equal(rwEvents[0]._sessionId, sid, 'session_rewound keeps the ACP session id');
+      // Rewinding to a removed cursor fails.
+      await expectInvalidParams(client.request('session/rewind', { sessionId: sid, cursorId: 'cur-2' }), 'no longer exists');
+      // Rewind is a ZCode fork onto the same turn.
+      assert.equal(forkRecords()[forkRecords().length - 1].params.target.messageId, 'msg-asst-1');
+      // The next prompt runs on the fork under the same ACP id and continues the cursor sequence.
+      const beforeP = ups.length;
+      const p = await client.request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: 'after rewind' }] });
+      assert.equal(p.stopReason, 'end_turn');
+      const sent = ups.slice(beforeP).filter((u) => u.sessionUpdate === 'agent_message_chunk' || u.sessionUpdate === 'cursor_update');
+      assert.ok(sent.length > 0 && sent.every((u) => u._sessionId === sid), 'post-rewind updates keep the ACP session id');
+      assert.equal(cursorIds()[cursorIds().length - 1], 'cur-3');
+      // Rewinding to the latest cursor is a no-op (no new fork).
+      const forksBefore = forkRecords().length;
+      assert.deepEqual(await client.request('session/rewind', { sessionId: sid, cursorId: 'cur-3' }), {});
+      assert.equal(forkRecords().length, forksBefore);
+      // session/rewind requires a cursorId
+      await expectInvalidParams(client.request('session/rewind', { sessionId: sid }), 'cursorId');
+      console.log('ACP cursors + session/fork + session/rewind passed');
+    }, { clientCapabilities: { session: { cursors: {}, rewind: {} } } });
+    console.log('Cursors / fork / rewind tests passed');
   } finally {
     for (const [key, value] of saved) {
       if (value === undefined) delete process.env[key];

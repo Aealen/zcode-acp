@@ -15,11 +15,24 @@ const { encodeModelValue, parseModelValue } = require('./model-value.cjs');
 
 const LOG_DIR = path.join(os.homedir(), '.zcode-acp');
 const LOG_FILE = path.join(LOG_DIR, 'cindy-acp.log');
+const SETTINGS_FILE = process.env.ZCODE_ACP_SETTINGS_FILE || path.join(LOG_DIR, 'settings.json');
 
 try {
   fs.mkdirSync(LOG_DIR, { recursive: true });
 } catch {
   // ignore
+}
+
+function readDefaultModelSelection() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+    if (cfg && typeof cfg.defaultModel === 'string' && cfg.defaultModel.trim()) {
+      return parseModelValue(cfg.defaultModel.trim());
+    }
+  } catch {
+    // missing/invalid settings file: use ZCode's default model
+  }
+  return null;
 }
 
 function log(...args) {
@@ -32,7 +45,7 @@ function log(...args) {
 }
 
 const ACP_PROTOCOL_VERSION = 1;
-const ACP_AGENT_VERSION = '0.2.2';
+const ACP_AGENT_VERSION = '0.2.3';
 const ACP_ADDITIONAL_DIRECTORIES_MAX = 256;
 
 const MODE_OPTIONS = [
@@ -82,7 +95,7 @@ class ZCodeRequestError extends Error {
 // Extension methods (zcode/*) forward ZCode errors unchanged:
 // - numeric JSON-RPC codes keep their code, message and data;
 // - string codes (e.g. ModelNotFound) cannot be JSON-RPC error codes, so they
-//   are reported as -32000 with the original formatted message (which already
+//   are reported as -32603 with the original formatted message (which already
 //   contains the code) plus data.zcodeCode.
 function sendExtensionError(id, err) {
   if (id === undefined) return;
@@ -99,7 +112,7 @@ function sendExtensionError(id, err) {
       acpSend({ jsonrpc: '2.0', id, error: payload });
       return;
     }
-    const payload = { code: -32000, message: err.message };
+    const payload = { code: -32603, message: err.message };
     const data = {};
     if (err.zcodeCode !== undefined) data.zcodeCode = err.zcodeCode;
     if (err.zcodeData !== undefined) data.zcodeData = err.zcodeData;
@@ -107,7 +120,7 @@ function sendExtensionError(id, err) {
     acpSend({ jsonrpc: '2.0', id, error: payload });
     return;
   }
-  acpSend({ jsonrpc: '2.0', id, error: { code: -32000, message: err && err.message ? err.message : String(err) } });
+  acpSend({ jsonrpc: '2.0', id, error: { code: -32603, message: err && err.message ? err.message : String(err) } });
 }
 
 // Resolve an ACP modeId (from modes.availableModes / the mode config option)
@@ -366,7 +379,7 @@ function acpNotify(method, params) {
 }
 
 function acpUpdate(sessionId, update) {
-  acpNotify('session/update', { sessionId, update });
+  acpNotify('session/update', { sessionId: toAcpSessionId(sessionId), update });
 }
 
 function acpRequest(method, params) {
@@ -591,7 +604,7 @@ async function forwardPermissionToAcp(params) {
   log('forwarding permission request:', sessionId, toolName, toolCallId);
   try {
     const resp = await acpRequest('session/request_permission', {
-      sessionId,
+      sessionId: toAcpSessionId(sessionId),
       toolCall,
       options: acpOptions,
     });
@@ -825,7 +838,7 @@ async function forwardUserInputToAcp(params) {
   if (requestId) zcodeMeta.requestId = requestId;
   if (typeof params.toolName === 'string' && params.toolName) zcodeMeta.toolName = params.toolName;
   const acpParams = {
-    sessionId,
+    sessionId: toAcpSessionId(sessionId),
     mode: 'form',
     message: form.message,
     requestedSchema: form.requestedSchema,
@@ -851,7 +864,7 @@ async function forwardUserInputToAcp(params) {
     log('elicitation/create failed:', requestId || '(none)', text.slice(0, 200));
     return {
       error: {
-        code: -32000,
+        code: -32603,
         message: `interaction/requestUserInput: ACP client elicitation failed: ${text}`,
         data: { reason: 'elicitation_failed', requestId: requestId || undefined },
       },
@@ -867,6 +880,19 @@ let zcode = null;
 let shuttingDown = false;
 let clientCapabilities = {};
 let promptInputSeq = 0;
+
+// ACP session id -> ZCode native id. Both start out equal; they diverge only
+// after session/rewind, which ACP defines as "the session keeps its ID" while
+// ZCode can only rewind by forking (a new native id). `sessions` is keyed by
+// the native id; these two maps translate at the ACP boundary.
+const acpToNative = new Map();
+const nativeToAcp = new Map();
+function toNativeSessionId(id) {
+  return acpToNative.get(id) || id;
+}
+function toAcpSessionId(id) {
+  return nativeToAcp.get(id) || id;
+}
 
 // Bounded stale-id sets (oldest evicted) so a long-lived session does not
 // grow them without bound.
@@ -907,6 +933,87 @@ function teardownSessionState(sessionId, existing, opts = {}) {
     existing.pending = null;
     if (opts.stopTurn && zcode) zcode.request('session/stop', { sessionId }).catch(() => {});
     pending.resolve({ stopReason: 'cancelled' });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ACP cursors (unstable): anchors for session/fork and session/rewind
+// ---------------------------------------------------------------------------
+// One cursor per completed turn, anchored after the turn's last assistant
+// message: forking there copies every turn up to and including it, rewinding
+// there drops everything after it. ZCode forks at a message inclusively, so
+// the ZCode target behind a cursor is that assistant message. cursor_update
+// goes only to a Client that advertised clientCapabilities.session.cursors;
+// the cursor list is kept regardless so a late fork/rewind can still resolve.
+function clientWantsCursors() {
+  const sessionCaps = clientCapabilities && clientCapabilities.session;
+  return !!(sessionCaps && sessionCaps.cursors && typeof sessionCaps.cursors === 'object');
+}
+
+function clientWantsRewind() {
+  const sessionCaps = clientCapabilities && clientCapabilities.session;
+  return !!(sessionCaps && sessionCaps.rewind && typeof sessionCaps.rewind === 'object');
+}
+
+// ZCode fork target behind a cursor: ZCode forks at a message inclusively, so
+// forking at the turn's assistant message keeps that turn and everything
+// before it.
+function forkTargetForCursor(cursor) {
+  return { kind: 'message', messageId: cursor.assistantMessageId };
+}
+
+// Session state for a ZCode fork. The fork response carries a snapshot, but
+// fall back to the source's catalog when it is thin so config options and
+// modes survive.
+function metaForFork(forked, source) {
+  let meta = {};
+  try {
+    meta = extractSnapshotMeta(forked && forked.snapshot ? forked.snapshot : {});
+  } catch {
+    meta = {};
+  }
+  return {
+    acpMode: meta.acpMode || source.acpMode,
+    thoughtLevel: meta.thoughtLevel || source.thoughtLevel,
+    thoughtLevels: Array.isArray(meta.thoughtLevels) && meta.thoughtLevels.length > 0 ? meta.thoughtLevels : source.thoughtLevels,
+    models: Array.isArray(meta.models) && meta.models.length > 0 ? meta.models : source.models,
+    modelValue: meta.modelValue || source.modelValue,
+  };
+}
+
+async function openForkedSession(source, forked, { cwd, systemPromptText }) {
+  const forkedId = forked && forked.forkedSessionId;
+  if (!forkedId) throw new Error('ZCode session/fork returned no forkedSessionId');
+  if (sessions.has(forkedId)) {
+    throw new AcpError(-32603, `ZCode returned a fork session id that is already open: ${forkedId}`);
+  }
+  const state = createSessionState(metaForFork(forked, source), { cwd, systemPromptText });
+  sessions.set(forkedId, state);
+  await zcode.request('session/subscribe', {
+    sessionId: forkedId,
+    deliveryKind: 'desktop-continuous',
+    includeSnapshot: false,
+  });
+  zcode.onEvent(forkedId, (event) => handleZCodeEvent(forkedId, event));
+  return { forkedId, state };
+}
+
+function announceTurnCursor(sessionId, session, userMessageId, assistantMessageId) {
+  session.cursorSeq += 1;
+  const cursor = {
+    cursorId: `cur-${session.cursorSeq}`,
+    anchor: { type: 'agent_message', messageId: assistantMessageId, position: 'after' },
+    userMessageId: userMessageId || null,
+    assistantMessageId,
+  };
+  session.cursors.push(cursor);
+  if (clientWantsCursors()) {
+    acpUpdate(sessionId, {
+      sessionUpdate: 'cursor_update',
+      cursorId: cursor.cursorId,
+      anchor: cursor.anchor,
+      capabilities: { fork: {}, rewind: {} },
+    });
   }
 }
 
@@ -981,6 +1088,9 @@ function handleZCodeEvent(sessionId, event) {
     } else if (eventTurnId) {
       session.currentTurnId = eventTurnId;
     }
+    // Anchor data for this turn's cursor, announced on turn.completed.
+    session.turnUserMessageId = typeof payload.messageId === 'string' && payload.messageId ? payload.messageId : null;
+    session.turnAssistantMessageId = null;
     return;
   }
 
@@ -1008,6 +1118,9 @@ function handleZCodeEvent(sessionId, event) {
   }
 
   if (type === 'model.streaming') {
+    if (!session.turnAssistantMessageId && typeof payload.assistantMessageId === 'string' && payload.assistantMessageId) {
+      session.turnAssistantMessageId = payload.assistantMessageId;
+    }
     if (payload.kind === 'text_delta' && payload.delta) {
       session.streamed = true;
       acpUpdate(sessionId, {
@@ -1140,6 +1253,12 @@ function handleZCodeEvent(sessionId, event) {
         : 'end_turn';
       pending.resolve({ stopReason });
     }
+    // The turn is history now: offer its end as a fork/rewind anchor.
+    if (session.turnAssistantMessageId) {
+      announceTurnCursor(sessionId, session, session.turnUserMessageId, session.turnAssistantMessageId);
+    }
+    session.turnUserMessageId = null;
+    session.turnAssistantMessageId = null;
     // Refresh snapshot-derived state (usage, plan, title, commands, config)
     // once the turn settles; the fake/empty snapshots emit nothing.
     scheduleSessionRefresh(sessionId);
@@ -1331,6 +1450,29 @@ function parseSystemPrompt(raw) {
   return { mode: 'append', text };
 }
 
+// ZCode reads AGENTS.md from the workspace root and from ~/.zcode and
+// truncates each file at 100 KB without telling anyone: the tail is simply
+// not read. zcode-acp never writes these files (ACP systemPrompt is carried
+// in the prompt instead), so this only surfaces the condition in the log for
+// a host wondering why ZCode ignored the end of its own instructions file.
+// Informational: the file is the user's content, the session still opens.
+const ZCODE_INSTRUCTIONS_FILE_MAX_BYTES = 100 * 1024;
+function warnOversizedInstructionsFiles(cwd) {
+  const candidates = [];
+  if (typeof cwd === 'string' && cwd) candidates.push(path.join(cwd, 'AGENTS.md'));
+  candidates.push(path.join(os.homedir(), '.zcode', 'AGENTS.md'));
+  for (const file of candidates) {
+    try {
+      const size = fs.statSync(file).size;
+      if (size > ZCODE_INSTRUCTIONS_FILE_MAX_BYTES) {
+        log(`warning: ${file} is ${size} bytes; ZCode stops reading AGENTS.md at ${ZCODE_INSTRUCTIONS_FILE_MAX_BYTES} bytes, so its tail is not loaded`);
+      }
+    } catch {
+      // absent or unreadable: nothing to warn about
+    }
+  }
+}
+
 function createSessionState(meta, extra = {}) {
   const acpMode = meta.acpMode || 'default';
   return {
@@ -1351,6 +1493,15 @@ function createSessionState(meta, extra = {}) {
     staleInputIds: new Set(),
     currentTurnId: null,
     lastCancelAt: 0,
+    // Workspace directory the session was opened with (null when resumed
+    // without cwd); zcode/generateText falls back to it.
+    cwd: typeof extra.cwd === 'string' && extra.cwd ? extra.cwd : null,
+    // ACP cursors (unstable fork/rewind anchors), oldest first; and the ids
+    // of the turn in flight, used to anchor that turn's cursor when it ends.
+    cursors: [],
+    cursorSeq: 0,
+    turnUserMessageId: null,
+    turnAssistantMessageId: null,
     systemPromptText: extra.systemPromptText || null,
     systemPromptApplied: false,
     // Snapshot-derived state (used for de-duplicated session/update pushes).
@@ -1798,6 +1949,17 @@ function replayToolPart(sessionId, part) {
 
 function replayHistoryMessages(sessionId, messages) {
   const stats = { messages: messages.length, userChunks: 0, assistantChunks: 0, toolCalls: 0 };
+  // Turn boundaries in the replayed history become cursors too, so a loaded
+  // session can be forked/rewound to any of its earlier turns.
+  let lastUserMessageId = null;
+  let lastAssistantMessageId = null;
+  const flushTurn = () => {
+    if (lastAssistantMessageId) {
+      announceTurnCursor(sessionId, sessions.get(sessionId) || { cursors: [], cursorSeq: 0 }, lastUserMessageId, lastAssistantMessageId);
+    }
+    lastUserMessageId = null;
+    lastAssistantMessageId = null;
+  };
   for (const message of messages) {
     if (!message || typeof message !== 'object') continue;
     const info = message.info && typeof message.info === 'object' ? message.info : {};
@@ -1808,6 +1970,12 @@ function replayHistoryMessages(sessionId, messages) {
     if (!messageId) {
       const withId = parts.find((p) => p && typeof p.messageId === 'string' && p.messageId);
       if (withId) messageId = withId.messageId;
+    }
+    if (role === 'user' && messageId) {
+      flushTurn();
+      lastUserMessageId = messageId;
+    } else if (role === 'assistant' && messageId) {
+      lastAssistantMessageId = messageId;
     }
     for (const part of parts) {
       if (!part || typeof part !== 'object') continue;
@@ -1834,6 +2002,7 @@ function replayHistoryMessages(sessionId, messages) {
       }
     }
   }
+  flushTurn();
   return stats;
 }
 
@@ -2046,6 +2215,9 @@ const ZCODE_EXTENSION_DECLARATIONS = {
   'zcode/listSessions': { available: true, zcodeMethod: 'session/list' },
   'zcode/forkSession': { available: true, zcodeMethod: 'session/fork' },
   'zcode/compactSession': { available: true, zcodeMethod: 'session/compact' },
+  // Session-free single model call: costs tokens like any turn, creates no
+  // session, and is never invoked by zcode-acp on its own.
+  'zcode/generateText': { available: true, zcodeMethod: 'workspace/generateText' },
   'zcode/sessionMessages': { available: true, zcodeMethod: 'session/messages' },
   'zcode/sessionEvents': { available: true, zcodeMethod: 'session/events' },
   'zcode/sessionUsage': { available: true, zcodeMethod: 'session/usage' },
@@ -2055,7 +2227,7 @@ const ZCODE_EXTENSION_DECLARATIONS = {
   'zcode/sessionTodos': {
     available: true,
     derivedFrom: 'session/read',
-    note: 'ZCode Protocol 0.18.4 has no todo/checklist method; todos/todoGroups are read from the session snapshot',
+    note: 'ZCode Protocol has no todo/checklist method; todos/todoGroups are read from the session snapshot',
   },
   'zcode/cancelBackgroundTask': { available: true, zcodeMethod: 'session/cancelBackgroundTask' },
   'zcode/mcpList': { available: true, zcodeMethod: 'mcp/list' },
@@ -2066,15 +2238,17 @@ const ZCODE_EXTENSION_DECLARATIONS = {
   'zcode/providerUpdateAccountConfig': { available: true, zcodeMethod: 'provider/updateAccountConfig' },
 };
 
-// Native ZCode methods confirmed absent in ZCode Protocol 0.18.4 (probe):
-// they are not implemented and clients get an explicit error rather than a
-// fabricated success.
+// Native ZCode methods confirmed absent from the app-server protocol (probed
+// on ZCode 0.18.4 and 0.21.1; runtime/capabilities reports feature flags,
+// not a method list, so this stays a hand-kept record): they are not
+// implemented and clients get an explicit error rather than a fabricated
+// success. session/rewind is not listed: it is implemented on top of
+// session/fork.
 const ZCODE_EXTENSION_UNAVAILABLE = {
-  'todo/*': 'ZCode Protocol 0.18.4 has no todo/checklist method; use zcode/sessionTodos (derived from the session/read snapshot)',
-  'session/setTitle': 'ZCode Protocol 0.18.4 has no session rename method',
-  'session/delete': 'ZCode Protocol 0.18.4 has no session delete method',
-  'session/rewind': 'ZCode Protocol 0.18.4 has no session/rewind method',
-  'session/archive': 'ZCode Protocol 0.18.4 has no session archive method',
+  'todo/*': 'ZCode Protocol has no todo/checklist method; use zcode/sessionTodos (derived from the session/read snapshot)',
+  'session/setTitle': 'ZCode Protocol has no session rename method',
+  'session/delete': 'ZCode Protocol has no session delete method',
+  'session/archive': 'ZCode Protocol has no session archive method',
 };
 
 // zcode/listSessions keeps its own legacy handler (unknown fields ignored).
@@ -2198,6 +2372,63 @@ function optionalFiniteNumber(method, label, value) {
   return value;
 }
 
+// ZCode session/create + session/resume take toolAllowlist / toolDenylist as
+// arrays of tool names. A tool outside the allowlist is not offered to the
+// model at all (TOOL_NOT_FOUND), which is stricter than plan mode: plan mode
+// only changes the permission decision. Both lists are honored on create and
+// again on resume, so a resumed session must repeat them.
+function optionalStringList(method, label, value, { max = 256 } = {}) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new AcpError(-32602, `${method}: ${label} must be a non-empty array of strings`);
+  }
+  if (value.length > max) throw new AcpError(-32602, `${method}: ${label} accepts at most ${max} entries`);
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim() === '') {
+      throw new AcpError(-32602, `${method}: ${label} entries must be non-empty strings`);
+    }
+    const name = item.trim();
+    if (!out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+function readZcodeMeta(params) {
+  const meta = params && params._meta && typeof params._meta === 'object' ? params._meta.zcode : undefined;
+  return meta && typeof meta === 'object' && !Array.isArray(meta) ? meta : {};
+}
+
+// Session-level ZCode extensions carried in params._meta.zcode on
+// session/new and session/load|resume. Only the known keys are read; _meta is
+// the ACP extension area so unknown keys are left alone.
+//   toolAllowlist / toolDenylist -> forwarded to ZCode verbatim
+function resolveZCodeSessionExtensions(method, params) {
+  const meta = readZcodeMeta(params);
+  const allow = optionalStringList(method, '_meta.zcode.toolAllowlist', meta.toolAllowlist);
+  const deny = optionalStringList(method, '_meta.zcode.toolDenylist', meta.toolDenylist);
+  if (allow && deny) {
+    const clash = allow.find((name) => deny.includes(name));
+    if (clash) throw new AcpError(-32602, `${method}: "${clash}" is in both toolAllowlist and toolDenylist`);
+  }
+  return {
+    ...(allow ? { toolAllowlist: allow } : {}),
+    ...(deny ? { toolDenylist: deny } : {}),
+  };
+}
+
+// ZCode generates a session title with the session's own model after the
+// first turn of every interactive session whose first input is 10+ chars:
+// one extra model call per session that ACP hosts do not need, since they
+// name sessions themselves. Off by default; ZCODE_ACP_TITLE_GENERATION=1
+// restores ZCode's behavior, and params._meta.zcode.titleGenerationEnabled
+// wins over the environment.
+function resolveTitleGenerationEnabled(method, params) {
+  const explicit = optionalBoolean(method, '_meta.zcode.titleGenerationEnabled', readZcodeMeta(params).titleGenerationEnabled);
+  if (explicit !== undefined) return explicit;
+  return process.env.ZCODE_ACP_TITLE_GENERATION === '1' ? undefined : false;
+}
+
 function pickDefined(source, fields) {
   const out = {};
   if (!source || typeof source !== 'object' || Array.isArray(source)) return out;
@@ -2227,6 +2458,27 @@ function pickWorkspaceStrict(method, value) {
   }
   if (!out.workspaceKey) out.workspaceKey = out.workspaceIdentity || out.workspacePath;
   return out;
+}
+
+// zcode/generateText messages: the plain chat subset of ZCode's message
+// union (system / user / assistant, text content only). Tool messages and
+// assistant toolCalls are not accepted; callers that need tools should run a
+// session instead of a one-shot text call.
+function parseGenerateTextMessages(method, raw) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new AcpError(-32602, `${method}: messages must be a non-empty array`);
+  }
+  if (raw.length > 256) throw new AcpError(-32602, `${method}: messages accepts at most 256 entries`);
+  return raw.map((entry, index) => {
+    const label = `messages[${index}]`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new AcpError(-32602, `${method}: ${label} must be an object`);
+    }
+    rejectUnknownFields(method, label, entry, ['role', 'content']);
+    const role = requireEnum(method, `${label}.role`, entry.role, ['system', 'user', 'assistant']);
+    const content = requireStringValue(method, `${label}.content`, entry.content);
+    return { role, content };
+  });
 }
 
 // ZCode fork target schema `z4r` (discriminated union on kind).
@@ -2489,6 +2741,59 @@ async function runZCodeExtension(method, p) {
       }
       return result;
     }
+    case 'zcode/generateText': {
+      // Session-scoped so the session's model catalog supplies the defaults:
+      // ZCode rejects workspace/generateText without selection.options.reasoningLevel
+      // for every model, and only the catalog knows which levels a model takes.
+      rejectUnknownParams(method, p, [
+        'sessionId', 'workspacePath', 'workspaceKey', 'model', 'reasoningLevel', 'prompt', 'messages', 'maxOutputTokens', 'querySource', 'operationId',
+      ]);
+      const sessionId = requireNonEmptyString(method, 'sessionId', p.sessionId);
+      const session = sessions.get(sessionId);
+      if (!session) throw new AcpError(-32002, `unknown session: ${sessionId}`);
+      const workspacePath = optionalNonEmptyString(method, 'workspacePath', p.workspacePath) ?? session.cwd;
+      if (!workspacePath) {
+        throw new AcpError(-32602, `${method}: workspacePath is required (session was resumed without cwd)`);
+      }
+      const workspaceKey = optionalNonEmptyString(method, 'workspaceKey', p.workspaceKey) ?? workspacePath;
+      const rawModel = optionalNonEmptyString(method, 'model', p.model) ?? session.modelValue;
+      if (!rawModel) throw new AcpError(-32602, `${method}: model is required (session has no current model)`);
+      const ref = parseModelValue(rawModel);
+      if (!ref) {
+        throw new AcpError(-32602, `${method}: model "${rawModel.slice(0, 100)}" must be "providerId/modelId"`);
+      }
+      const catalogEntry = Array.isArray(session.models)
+        ? session.models.find((m) => m.value === rawModel)
+        : null;
+      const reasoningLevel = optionalNonEmptyString(method, 'reasoningLevel', p.reasoningLevel)
+        ?? (catalogEntry && catalogEntry.reasoningLevel ? catalogEntry.reasoningLevel : undefined);
+      const request = {
+        workspace: { workspacePath, workspaceKey },
+        selection: {
+          providerId: ref.providerId,
+          modelId: ref.modelId,
+          ...(reasoningLevel !== undefined ? { options: { reasoningLevel } } : {}),
+        },
+        querySource: optionalNonEmptyString(method, 'querySource', p.querySource) ?? 'zcode_acp_generate_text',
+      };
+      const prompt = optionalNonEmptyString(method, 'prompt', p.prompt);
+      const messages = p.messages === undefined ? undefined : parseGenerateTextMessages(method, p.messages);
+      if ((prompt === undefined) === (messages === undefined)) {
+        throw new AcpError(-32602, `${method}: provide exactly one of prompt or messages`);
+      }
+      if (prompt !== undefined) request.prompt = prompt;
+      else request.messages = messages;
+      const maxOutputTokens = optionalInteger(method, 'maxOutputTokens', p.maxOutputTokens, { min: 1 });
+      if (maxOutputTokens !== undefined) request.maxOutputTokens = maxOutputTokens;
+      const operationId = optionalNonEmptyString(method, 'operationId', p.operationId);
+      if (operationId !== undefined) request.operationId = operationId;
+      const r = await zcode.request('workspace/generateText', request);
+      const result = pickDefined(r, ['text', 'finishReason']);
+      if (r && r.usage && typeof r.usage === 'object' && !Array.isArray(r.usage)) {
+        result.usage = pickDefined(r.usage, ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']);
+      }
+      return result;
+    }
     case 'zcode/sessionMessages': {
       rejectUnknownParams(method, p, ['sessionId', 'afterMessageId', 'limit', 'direction']);
       const request = { sessionId: requireNonEmptyString(method, 'sessionId', p.sessionId) };
@@ -2707,9 +3012,16 @@ async function handleAcpMessage(msg) {
     return;
   }
 
-  const { id, method, params } = msg;
+  const { id, method } = msg;
   if (!method) return;
   log('acp <-', method);
+  // Inbound ACP session ids become ZCode native ids here, so every handler
+  // below (and `sessions`) only ever sees the native id.
+  let params = msg.params;
+  if (params && typeof params === 'object' && typeof params.sessionId === 'string') {
+    const native = toNativeSessionId(params.sessionId);
+    if (native !== params.sessionId) params = { ...params, sessionId: native };
+  }
 
   if (method === 'initialize') {
     clientCapabilities = params && params.clientCapabilities && typeof params.clientCapabilities === 'object'
@@ -2755,8 +3067,14 @@ async function handleAcpMessage(msg) {
               // Append mode only; emulated by prefixing the first prompt of
               // the session (ZCode has no system-prompt field). See README.
               systemPrompt: {},
+              // Unstable ACP: cursors are announced per completed turn (only
+              // to a Client advertising session.cursors); fork copies history
+              // up to a cursor via ZCode session/fork, rewind is a fork whose
+              // native id replaces the old one under the same ACP id.
+              fork: {},
+              rewind: {},
               // session/delete and session/set_title are intentionally NOT
-              // advertised: ZCode Protocol 0.18.4 has no rename/delete API.
+              // advertised: ZCode Protocol has no rename/delete API.
             },
           },
           _meta: {
@@ -2780,11 +3098,15 @@ async function handleAcpMessage(msg) {
     try {
       await zcode.ready;
       const cwd = (params && params.cwd) || process.cwd();
+      warnOversizedInstructionsFiles(cwd);
       const additionalDirectories = parseAdditionalDirectories(params && params.additionalDirectories);
       const systemPrompt = parseSystemPrompt(params && params.systemPrompt);
       const initialMode = process.env.ZCODE_ACP_MODE
         ? acpModeToZCode(process.env.ZCODE_ACP_MODE)
         : 'build';
+      const defaultModel = readDefaultModelSelection();
+      const sessionExtensions = resolveZCodeSessionExtensions(method, params);
+      const titleGenerationEnabled = resolveTitleGenerationEnabled(method, params);
       // systemPrompt is not part of ZCode's strict session/create schema: it
       // is stored on the session and prefixed to the first prompt instead.
       const createParams = {
@@ -2792,12 +3114,43 @@ async function handleAcpMessage(msg) {
         mode: initialMode,
         ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
         ...resolveMcpServersParam(params),
+        ...sessionExtensions,
+        ...(titleGenerationEnabled !== undefined ? { titleGenerationEnabled } : {}),
       };
       const snapshot = await zcode.request('session/create', createParams);
-      const meta = extractSnapshotMeta(snapshot);
+      let meta = extractSnapshotMeta(snapshot);
       if (!meta.sessionId) throw new Error('ZCode session/create returned no sessionId');
 
+      // Apply the plugin-configured default model after the session exists.
+      // ZCode session/create with a model requires a per-model reasoningLevel;
+      // creating first lets us read it from the snapshot and fall back safely
+      // when the configured model is stale/unavailable.
+      if (defaultModel) {
+        const wantedValue = encodeModelValue(defaultModel);
+        if (wantedValue && meta.modelValue !== wantedValue) {
+          const target = Array.isArray(meta.models)
+            ? meta.models.find((m) => m.value === wantedValue)
+            : null;
+          if (target) {
+            const modelParams = { providerId: defaultModel.providerId, modelId: defaultModel.modelId };
+            if (target.reasoningLevel) modelParams.options = { reasoningLevel: target.reasoningLevel };
+            try {
+              const switched = await zcode.request('session/setModel', { sessionId: meta.sessionId, model: modelParams });
+              const fullModels = meta.models;
+              const nextMeta = extractSnapshotMeta(switched);
+              if (nextMeta.models.length <= 1) nextMeta.models = fullModels;
+              meta = nextMeta;
+            } catch (err) {
+              log('default model apply failed:', err && err.message ? err.message : String(err));
+            }
+          } else {
+            log('default model not found in snapshot; keeping ZCode default');
+          }
+        }
+      }
+
       const sessionState = createSessionState(meta, {
+        cwd,
         systemPromptText: systemPrompt ? systemPrompt.text : null,
       });
       sessions.set(meta.sessionId, sessionState);
@@ -2825,7 +3178,7 @@ async function handleAcpMessage(msg) {
       applySnapshotState(meta.sessionId, sessionState, snapshot);
     } catch (err) {
       log('session/new failed:', err && err.message ? err.message : String(err));
-      sendAcpError(id, err, -32000);
+      sendAcpError(id, err, -32603);
     }
     return;
   }
@@ -2836,13 +3189,18 @@ async function handleAcpMessage(msg) {
       const sessionId = params && params.sessionId;
       if (!sessionId) throw new AcpError(-32602, 'sessionId is required');
       const cwd = params && params.cwd;
+      if (cwd) warnOversizedInstructionsFiles(cwd);
       const additionalDirectories = parseAdditionalDirectories(params && params.additionalDirectories);
       const systemPrompt = parseSystemPrompt(params && params.systemPrompt);
+      // toolAllowlist / toolDenylist are honored on resume too; a host that
+      // set them on session/new must repeat them here to keep the restriction.
+      const sessionExtensions = resolveZCodeSessionExtensions(method, params);
       const resumeParams = {
         sessionId,
         ...(cwd ? { workspace: { workspacePath: cwd, workspaceKey: cwd } } : {}),
         ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
         ...resolveMcpServersParam(params),
+        ...sessionExtensions,
       };
       const snapshot = await zcode.request('session/resume', resumeParams);
       const meta = extractSnapshotMeta(snapshot);
@@ -2853,6 +3211,7 @@ async function handleAcpMessage(msg) {
       zcode.offEvents(sessionId);
 
       const sessionState = createSessionState(meta, {
+        cwd: cwd || (previous && previous.cwd) || null,
         systemPromptText: systemPrompt ? systemPrompt.text : null,
       });
       if (previous) {
@@ -3056,7 +3415,7 @@ async function handleAcpMessage(msg) {
           jsonrpc: '2.0',
           id,
           error: {
-            code: -32000,
+            code: -32603,
             message: 'a prompt turn is already in progress for this session; wait for it to finish or send session/cancel first',
             data: { reason: 'turn_in_progress', sessionId },
           },
@@ -3090,7 +3449,7 @@ async function handleAcpMessage(msg) {
       if (session.pending !== pendingEntry) {
         // Cancelled/closed/teardown replaced pending while a busy retry was
         // in flight: that path already resolved this entry as cancelled, so
-        // emit its result instead of a stale -32000 error.
+        // emit its result instead of a stale -32603 error.
         try {
           const result = await turnPromise;
           if (id !== undefined) {
@@ -3098,14 +3457,14 @@ async function handleAcpMessage(msg) {
           }
         } catch (turnErr) {
           if (id !== undefined) {
-            acpSend({ jsonrpc: '2.0', id, error: { code: -32000, message: turnErr.message || String(turnErr) } });
+            acpSend({ jsonrpc: '2.0', id, error: { code: -32603, message: turnErr.message || String(turnErr) } });
           }
         }
         return;
       }
       session.pending = null;
       if (id !== undefined) {
-        acpSend({ jsonrpc: '2.0', id, error: { code: -32000, message: err.message || String(err) } });
+        acpSend({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message || String(err) } });
       }
       return;
     }
@@ -3117,7 +3476,7 @@ async function handleAcpMessage(msg) {
       }
     } catch (err) {
       if (id !== undefined) {
-        acpSend({ jsonrpc: '2.0', id, error: { code: -32000, message: err.message || String(err) } });
+        acpSend({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message || String(err) } });
       }
     }
     return;
@@ -3158,6 +3517,9 @@ async function handleAcpMessage(msg) {
       }
       sessions.delete(sessionId);
       zcode.offEvents(sessionId);
+      const closedAcpId = toAcpSessionId(sessionId);
+      acpToNative.delete(closedAcpId);
+      nativeToAcp.delete(sessionId);
       await zcode.request('session/close', { sessionId }).catch(() => {});
     }
     if (id !== undefined) {
@@ -3185,7 +3547,113 @@ async function handleAcpMessage(msg) {
       }
     } catch (err) {
       log('session/list failed:', err && err.message ? err.message : String(err));
-      sendAcpError(id, err, -32000);
+      sendAcpError(id, err, -32603);
+    }
+    return;
+  }
+
+  if (method === 'session/fork') {
+    try {
+      await zcode.ready;
+      const sessionId = params && params.sessionId;
+      const source = sessions.get(sessionId);
+      if (!source) throw new AcpError(-32002, `unknown session: ${sessionId}`);
+      // ACP: with a cursorId fork exactly there; without one fork at the
+      // latest position and do not reject only for the missing id.
+      let cursor = null;
+      if (params && params.cursorId !== undefined && params.cursorId !== null) {
+        const cursorId = requireNonEmptyString(method, 'cursorId', params.cursorId);
+        cursor = source.cursors.find((c) => c.cursorId === cursorId) || null;
+        if (!cursor) throw new AcpError(-32602, `${method}: cursorId "${cursorId.slice(0, 64)}" was not announced on this session`);
+      } else {
+        cursor = source.cursors.length > 0 ? source.cursors[source.cursors.length - 1] : null;
+      }
+      if (!cursor) throw new AcpError(-32602, `${method}: the session has no completed turn to fork from`);
+      if (source.pending) throw new AcpError(-32602, `${method}: cannot fork while a prompt is running on the session`);
+      const forked = await zcode.request('session/fork', { sessionId, target: forkTargetForCursor(cursor) });
+      // cwd / additionalDirectories / mcpServers / systemPrompt / configOptions
+      // on the request are not applied: a ZCode fork inherits the source's
+      // workspace and settings. cwd is only remembered for zcode/generateText.
+      const { forkedId, state } = await openForkedSession(source, forked, {
+        cwd: (params && params.cwd) || source.cwd || null,
+        systemPromptText: null,
+      });
+      log(`session/fork: ${sessionId} -> ${forkedId} at ${cursor.cursorId}`);
+      if (id !== undefined) {
+        acpSend({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            sessionId: forkedId,
+            modes: buildSessionModes(state),
+            configOptions: buildConfigOptions(state),
+          },
+        });
+      }
+    } catch (err) {
+      log('session/fork failed:', err && err.message ? err.message : String(err));
+      sendAcpError(id, err, -32603);
+    }
+    return;
+  }
+
+  if (method === 'session/rewind') {
+    // ZCode has no rewind RPC; ACP rewind ("the session keeps its ID") is
+    // implemented as a fork at the cursor whose native id replaces the old
+    // one under the same ACP id.
+    try {
+      await zcode.ready;
+      const sessionId = params && params.sessionId;
+      const session = sessions.get(sessionId);
+      if (!session) throw new AcpError(-32002, `unknown session: ${sessionId}`);
+      const cursorId = requireNonEmptyString(method, 'cursorId', params && params.cursorId);
+      const cursor = session.cursors.find((c) => c.cursorId === cursorId);
+      if (!cursor) {
+        throw new AcpError(-32602, `${method}: cursorId "${cursorId.slice(0, 64)}" was not announced on this session or no longer exists`);
+      }
+      // Rewinding to the latest cursor is a no-op: nothing after it to drop.
+      if (session.cursors[session.cursors.length - 1] === cursor && !session.pending) {
+        if (id !== undefined) acpSend({ jsonrpc: '2.0', id, result: {} });
+        return;
+      }
+      // A running turn is cancelled first, as session/cancel would.
+      if (session.pending) {
+        const p = session.pending;
+        markPendingCancelled(session, p);
+        session.pending = null;
+        await zcode.request('session/stop', { sessionId }).catch(() => {});
+        p.resolve({ stopReason: 'cancelled' });
+        await sleepMs(300);
+      }
+      const acpId = toAcpSessionId(sessionId);
+      const forked = await zcode.request('session/fork', { sessionId, target: forkTargetForCursor(cursor) });
+      const keptCursors = session.cursors.slice(0, session.cursors.indexOf(cursor) + 1);
+      const cursorSeq = session.cursorSeq;
+      const cwd = session.cwd;
+      // A systemPrompt that was already folded into a prompt is part of the
+      // kept history and must not be prefixed again after the rewind.
+      const systemPromptText = session.systemPromptApplied ? null : session.systemPromptText;
+      zcode.offEvents(sessionId);
+      teardownSessionState(sessionId, session, {});
+      sessions.delete(sessionId);
+      nativeToAcp.delete(sessionId);
+      const { forkedId, state } = await openForkedSession(session, forked, { cwd, systemPromptText });
+      // ACP: history after the cursor is gone, so are its cursors; the kept
+      // ones stay addressable under the same ids.
+      state.cursors = keptCursors;
+      state.cursorSeq = cursorSeq;
+      acpToNative.set(acpId, forkedId);
+      nativeToAcp.set(forkedId, acpId);
+      log(`session/rewind: acp ${acpId} native ${sessionId} -> ${forkedId} at ${cursorId}`);
+      // ACP: session_rewound goes out before the response, and only to a
+      // Client that advertised session.rewind.
+      if (clientWantsRewind()) {
+        acpUpdate(forkedId, { sessionUpdate: 'session_rewound', cursorId });
+      }
+      if (id !== undefined) acpSend({ jsonrpc: '2.0', id, result: {} });
+    } catch (err) {
+      log('session/rewind failed:', err && err.message ? err.message : String(err));
+      sendAcpError(id, err, -32603);
     }
     return;
   }
@@ -3226,7 +3694,7 @@ async function handleAcpMessage(msg) {
     } catch (err) {
       log('zcode/listSessions failed:', err && err.message ? err.message : String(err));
       if (id !== undefined) {
-        acpSend({ jsonrpc: '2.0', id, error: { code: -32000, message: err.message || String(err) } });
+        acpSend({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message || String(err) } });
       }
     }
     return;

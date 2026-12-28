@@ -455,7 +455,7 @@ const SESSION_USAGE_ALLOWED_FIELDS = [
 ];
 
 function checkInitializeCapabilities(init) {
-  assert.equal(init.agentInfo && init.agentInfo.version, '0.2.2');
+  assert.equal(init.agentInfo && init.agentInfo.version, '0.2.3');
   assert.equal(init.agentCapabilities && init.agentCapabilities.loadSession, true, 'initialize should advertise loadSession');
   const sessionCaps = (init.agentCapabilities && init.agentCapabilities.sessionCapabilities) || {};
   for (const cap of ['list', 'resume', 'close', 'additionalDirectories', 'systemPrompt']) {

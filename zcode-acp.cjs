@@ -810,7 +810,34 @@ function mapElicitationResponseToZCode(resp, requestId, form) {
   return { action: 'decline', reason: `unrecognized elicitation action${actionText ? `: ${actionText}` : ''}` };
 }
 
+const inflightUserInputs = new Map();
+
 async function forwardUserInputToAcp(params) {
+  const requestId = typeof params.requestId === 'string' ? params.requestId : '';
+  const toolCallId = typeof params.toolCallId === 'string' ? params.toolCallId : '';
+  const dedupeKey = toolCallId ? `toolCall:${toolCallId}` : (requestId ? `request:${requestId}` : '');
+  if (dedupeKey) {
+    const existing = inflightUserInputs.get(dedupeKey);
+    if (existing) {
+      log('joining in-flight userInput elicitation:', requestId || '(none)', toolCallId || '(none)');
+      return existing;
+    }
+  }
+
+  const outcomePromise = forwardUserInputToAcpOnce(params);
+  if (dedupeKey) {
+    inflightUserInputs.set(dedupeKey, outcomePromise);
+    const clear = () => {
+      if (inflightUserInputs.get(dedupeKey) === outcomePromise) {
+        inflightUserInputs.delete(dedupeKey);
+      }
+    };
+    outcomePromise.then(clear, clear);
+  }
+  return outcomePromise;
+}
+
+async function forwardUserInputToAcpOnce(params) {
   const requestId = typeof params.requestId === 'string' ? params.requestId : '';
   const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
   if (!clientSupportsElicitationForm()) {
